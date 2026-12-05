@@ -296,10 +296,29 @@ void main() {
           isA<CatApiError>().having(
             (error) => error.message,
             'message',
-            contains('загрузить фото'),
+            contains('открыть фото'),
           ),
         ),
       );
     },
   );
+
+  test('photo redirects stay on HTTPS and carry no API key', () async {
+    final cdn = Uri.parse('https://cdn.example.test/photo.png');
+    final requests = <Uri>[];
+    final api = CatApi(
+      apiKey: 'fixture-key',
+      client: MockClient((request) async {
+        expect(request.headers, isNot(contains('x-api-key')));
+        requests.add(request.url);
+        final destination = request.url == _cat.photoUrl
+            ? cdn.toString()
+            : 'http://cdn.example.test/photo.png';
+        return http.Response('', 302, headers: {'location': destination});
+      }),
+    );
+    addTearDown(api.close);
+    await expectLater(api.photo(_cat.photoUrl), throwsA(isA<CatApiError>()));
+    expect(requests, [_cat.photoUrl, cdn]);
+  });
 }

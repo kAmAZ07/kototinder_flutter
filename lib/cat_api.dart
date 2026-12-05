@@ -1,5 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
+import 'dart:io';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -117,12 +118,12 @@ class CatApi {
   }
 
   Future<Uint8List> photo(Uri url) async {
-    try {
-      final response = await _get(url);
-      if (response.statusCode != 200 || response.bodyBytes.isEmpty) {
-        throw const CatApiError('Сервер не вернул изображение.');
-      }
+    final response = await _photoResponse(url);
+    if (response.statusCode != 200 || response.bodyBytes.isEmpty) {
+      throw const CatApiError('Сервис фотографий сейчас недоступен.');
+    }
 
+    try {
       final codec = await ui.instantiateImageCodec(response.bodyBytes);
       try {
         final frame = await codec.getNextFrame();
@@ -132,8 +133,29 @@ class CatApi {
       }
       return response.bodyBytes;
     } on Exception {
-      throw const CatApiError('Не удалось загрузить фото кота.');
+      throw const CatApiError('Не удалось открыть фото кота.');
     }
+  }
+
+  Future<http.Response> _photoResponse(Uri url) async {
+    for (var hop = 0; hop < 4; hop++) {
+      final response = await _get(url);
+      if (!const {301, 302, 303, 307, 308}.contains(response.statusCode)) {
+        return response;
+      }
+
+      final location = response.headers['location'];
+      final redirect = location == null ? null : Uri.tryParse(location);
+      final target = redirect == null ? null : url.resolveUri(redirect);
+      if (target == null ||
+          target == url ||
+          target.scheme != 'https' ||
+          target.host.isEmpty) {
+        break;
+      }
+      url = target;
+    }
+    throw const CatApiError('Не удалось получить фото по безопасному адресу.');
   }
 
   Future<List<Map<String, dynamic>>> _list(
@@ -194,6 +216,8 @@ class CatApi {
           .timeout(timeout);
     } on TimeoutException {
       throw const CatApiError('Сервис долго не отвечает. Попробуйте ещё раз.');
+    } on TlsException {
+      throw const CatApiError('Не удалось установить защищённое соединение.');
     } on http.ClientException {
       throw const CatApiError('Не удалось подключиться. Проверьте интернет.');
     }

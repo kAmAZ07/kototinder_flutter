@@ -53,9 +53,8 @@ class _HomeScreenState extends State<HomeScreen> {
       }
     });
 
-    Cat? candidate = _cat;
     try {
-      candidate ??= await _api.nextCat(previousPhoto: _previousPhoto);
+      final candidate = await _api.nextCat(previousPhoto: _previousPhoto);
       if (!mounted) return;
       final photo = await _api.photo(candidate.photoUrl);
       if (!mounted) return;
@@ -66,7 +65,6 @@ class _HomeScreenState extends State<HomeScreen> {
     } on CatApiError catch (error) {
       if (!mounted) return;
       setState(() {
-        _cat = candidate;
         _catError = error.message;
       });
     } finally {
