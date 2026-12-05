@@ -1,4 +1,4 @@
-﻿import 'dart:async';
+import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
 import 'dart:typed_data';
@@ -17,9 +17,41 @@ class Breed {
     final name = _readText(json, 'name');
     if (name == null) throw const FormatException('Missing breed name');
 
+    final description =
+        _readText(json, 'description') ?? 'Описание недоступно.';
+    final shifted = _shiftedDescriptionTail.firstMatch(description);
+    final height = json['height'];
+    if (shifted != null && height is Map<String, dynamic>) {
+      final weight = json['weight'];
+      final temperament = _readText(height, 'imperial');
+      final home = _readText(height, 'metric');
+      final dogs = weight is Map<String, dynamic>
+          ? _readText(weight, 'metric')
+          : null;
+      // Some TheCatAPI records have CSV columns shifted into the wrong fields.
+      if (temperament != null &&
+          temperament.contains(',') &&
+          home != null &&
+          dogs != null &&
+          _dogs.hasMatch(dogs)) {
+        final care = _readText(json, 'temperament');
+        return Breed(
+          name: name,
+          description: description.substring(0, shifted.start),
+          traits: {
+            'Темперамент': temperament,
+            'Совместимость с собаками': dogs,
+            'Особенности содержания': home,
+            if (care != null && !care.startsWith('Not applicable'))
+              'Уход': care,
+          },
+        );
+      }
+    }
+
     return Breed(
       name: name,
-      description: _readText(json, 'description') ?? 'Описание недоступно.',
+      description: description,
       traits: {
         for (final (label, key) in const [
           ('Происхождение', 'origin'),
@@ -31,6 +63,12 @@ class Breed {
       },
     );
   }
+
+  static const _range = r'\d+(?:\.\d+)?-\d+(?:\.\d+)?';
+  static final _shiftedDescriptionTail = RegExp(
+    ',(?:$_range,){8}(?:$_range|Unknown)\$',
+  );
+  static final _dogs = RegExp(r'\bdogs?\b', caseSensitive: false);
 
   final String name;
   final String description;

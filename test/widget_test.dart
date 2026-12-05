@@ -77,6 +77,27 @@ void _hasLikes(int likes) {
 }
 
 void main() {
+  test('breed details recover valid traits from shifted TheCatAPI fields', () {
+    final breed = Breed.fromJson({
+      'name': 'Fixture breed',
+      'description': 'Small, athletic cat.,6-9,15-23,5-8,13-20,4-9,1.8-4,3-7,1.4-3.2,12-15',
+      'life_span': '1',
+      'temperament': 'Not applicable - wild animal',
+      'height': {
+        'imperial': 'Active, Independent, Athletic',
+        'metric': 'Requires an experienced owner.',
+      },
+      'weight': {'imperial': '4', 'metric': 'May not be safe with dogs.'},
+    });
+
+    expect(breed.description, 'Small, athletic cat.');
+    expect(breed.traits, {
+      'Темперамент': 'Active, Independent, Athletic',
+      'Совместимость с собаками': 'May not be safe with dogs.',
+      'Особенности содержания': 'Requires an experienced owner.',
+    });
+  });
+
   testWidgets('like is consumed once and Back preserves the current photo', (
     tester,
   ) async {
