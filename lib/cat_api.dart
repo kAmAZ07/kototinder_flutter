@@ -1,7 +1,6 @@
-import 'dart:async';
+﻿import 'dart:async';
 import 'dart:convert';
 import 'dart:io';
-import 'dart:math';
 import 'dart:typed_data';
 import 'dart:ui' as ui;
 
@@ -51,10 +50,6 @@ class CatApiError implements Exception {
   final String message;
 }
 
-class _BodyTimeout extends CatApiError {
-  const _BodyTimeout(super.message);
-}
-
 class CatApi {
   CatApi({
     http.Client? client,
@@ -68,34 +63,23 @@ class CatApi {
        _apiKey = apiKey.trim();
 
   static const _defaultBaseUrl = 'https://api.thecatapi.com/v1';
-  static const _breedPageSize = 5;
-  static const _photoChunkSize = 8 * 1024;
-  static const _smallPhotoChunkSize = 1024;
-  static const _bodyTimeout = Duration(seconds: 7);
-  static const _parallelTransfers = 4;
-  static const _maxPhotoSize = 8 * 1024 * 1024;
-  static final _contentRange = RegExp(r'^bytes (\d+)-(\d+)/(\d+)$');
 
   final http.Client _client;
   final String baseUrl;
   final String _apiKey;
   final Duration timeout;
-  int _catalogPageSize = _breedPageSize;
-  int _imageChunkSize = _photoChunkSize;
 
   Future<Cat> nextCat({Uri? previousPhoto}) async {
-    for (var attempt = 0; attempt < 3; attempt++) {
-      final (images, _) = await _list('/images/search', {
-        'has_breeds': '1',
-        'include_breeds': '1',
-        'order': 'RAND',
-        'limit': '1',
-      });
-      for (final image in images) {
-        if (previousPhoto == null ||
-            Uri.tryParse(_readText(image, 'url') ?? '') != previousPhoto) {
-          return _parseCat(image);
-        }
+    final images = await _list('/images/search', {
+      'has_breeds': '1',
+      'include_breeds': '1',
+      'order': 'RAND',
+      'limit': '5',
+    });
+    for (final image in images) {
+      if (previousPhoto == null ||
+          Uri.tryParse(_readText(image, 'url') ?? '') != previousPhoto) {
+        return _parseCat(image);
       }
     }
     throw const CatApiError('Сервис пока не вернул нового кота.');
@@ -124,33 +108,7 @@ class CatApi {
   }
 
   Future<List<Breed>> breeds() async {
-    try {
-      return await _readBreeds(_catalogPageSize);
-    } on _BodyTimeout {
-      if (_catalogPageSize == 1) rethrow;
-      _catalogPageSize = 1;
-      return _readBreeds(_catalogPageSize);
-    }
-  }
-
-  Future<List<Breed>> _readBreeds(int pageSize) async {
-    final (data, total) = await _breedPage(0, pageSize);
-    if (total != null && total > data.length) {
-      final pageCount = (total / data.length).ceil();
-      for (var start = 1; start < pageCount; start += _parallelTransfers) {
-        final count = min(_parallelTransfers, pageCount - start);
-        final pages = await Future.wait(
-          List.generate(
-            count,
-            (offset) => _breedPage(start + offset, pageSize),
-          ),
-        );
-        for (final (items, _) in pages) {
-          data.addAll(items);
-        }
-      }
-    }
-
+    final data = await _list('/breeds');
     try {
       return data.map(Breed.fromJson).toList()
         ..sort((left, right) => left.name.compareTo(right.name));
@@ -159,100 +117,29 @@ class CatApi {
     }
   }
 
-  Future<(List<Map<String, dynamic>>, int?)> _breedPage(
-    int page,
-    int pageSize,
-  ) {
-    return _list('/breeds', {'limit': '$pageSize', 'page': '$page'});
-  }
-
   Future<Uint8List> photo(Uri url) async {
-    final bytes = await _downloadPhoto(url);
+    final response = await _photoResponse(url);
+    if (response.statusCode != 200 || response.bodyBytes.isEmpty) {
+      throw const CatApiError('Сервис фотографий сейчас недоступен.');
+    }
+
     try {
-      final codec = await ui.instantiateImageCodec(bytes);
+      final codec = await ui.instantiateImageCodec(response.bodyBytes);
       try {
         final frame = await codec.getNextFrame();
         frame.image.dispose();
       } finally {
         codec.dispose();
       }
-      return bytes;
+      return response.bodyBytes;
     } on Exception {
       throw const CatApiError('Не удалось открыть фото кота.');
     }
   }
 
-  Future<Uint8List> _downloadPhoto(Uri url) async {
-    try {
-      return await _photoBytes(url, _imageChunkSize);
-    } on _BodyTimeout {
-      if (_imageChunkSize == _smallPhotoChunkSize) rethrow;
-      _imageChunkSize = _smallPhotoChunkSize;
-      return _photoBytes(url, _imageChunkSize);
-    }
-  }
-
-  Future<Uint8List> _photoBytes(Uri url, int chunkSize) async {
-    final first = await _photoResponse(url, 0, chunkSize - 1);
-    if (first.statusCode == 200 && first.bodyBytes.isNotEmpty) {
-      return first.bodyBytes;
-    }
-
-    final total = _readPhotoRange(first, 0, chunkSize - 1);
-    if (total > _maxPhotoSize) {
-      throw const CatApiError('Фото слишком большое для загрузки.');
-    }
-    final bytes = BytesBuilder(copy: false)..add(first.bodyBytes);
-    final etag = first.headers['etag'];
-
-    for (var start = bytes.length; start < total;) {
-      final count = min(
-        _parallelTransfers,
-        ((total - start) / chunkSize).ceil(),
-      );
-      final chunks = await Future.wait(
-        List.generate(count, (offset) async {
-          final from = start + offset * chunkSize;
-          final to = min(total - 1, from + chunkSize - 1);
-          final chunk = await _photoResponse(url, from, to);
-          if (_readPhotoRange(chunk, from, to) != total ||
-              (etag != null && chunk.headers['etag'] != etag)) {
-            throw const CatApiError('Фото изменилось во время загрузки.');
-          }
-          return chunk.bodyBytes;
-        }),
-      );
-      for (final chunk in chunks) {
-        bytes.add(chunk);
-      }
-      start = bytes.length;
-    }
-    return bytes.takeBytes();
-  }
-
-  int _readPhotoRange(http.Response response, int start, int end) {
-    final range = _contentRange.firstMatch(
-      response.headers['content-range'] ?? '',
-    );
-    if (response.statusCode == 206 && range != null) {
-      final from = int.tryParse(range.group(1) ?? '');
-      final to = int.tryParse(range.group(2) ?? '');
-      final total = int.tryParse(range.group(3) ?? '');
-      if (from == start &&
-          total != null &&
-          to != null &&
-          to == min(total - 1, end) &&
-          to >= start &&
-          response.bodyBytes.length == to - start + 1) {
-        return total;
-      }
-    }
-    throw const CatApiError('Сервис фотографий вернул неполное фото.');
-  }
-
-  Future<http.Response> _photoResponse(Uri url, int start, int end) async {
+  Future<http.Response> _photoResponse(Uri url) async {
     for (var hop = 0; hop < 4; hop++) {
-      final response = await _getPhotoRange(url, start, end);
+      final response = await _get(url);
       if (!const {301, 302, 303, 307, 308}.contains(response.statusCode)) {
         return response;
       }
@@ -271,21 +158,7 @@ class CatApi {
     throw const CatApiError('Не удалось получить фото по безопасному адресу.');
   }
 
-  Future<http.Response> _getPhotoRange(Uri url, int start, int end) async {
-    final smallRange = end - start < _smallPhotoChunkSize;
-    final headers = {
-      'range': 'bytes=$start-$end',
-      'accept-encoding': 'identity',
-    };
-    try {
-      return await _get(url, headers: headers, freshConnection: smallRange);
-    } on _BodyTimeout {
-      if (!smallRange) rethrow;
-      return _get(url, headers: headers, freshConnection: true);
-    }
-  }
-
-  Future<(List<Map<String, dynamic>>, int?)> _list(
+  Future<List<Map<String, dynamic>>> _list(
     String path, [
     Map<String, String>? query,
   ]) async {
@@ -303,7 +176,6 @@ class CatApi {
     );
     final response = await _get(
       uri,
-      freshConnection: query?['limit'] == '1',
       headers: {if (_apiKey.isNotEmpty) 'x-api-key': _apiKey},
     );
     if (response.statusCode == 401 || response.statusCode == 403) {
@@ -327,44 +199,28 @@ class CatApi {
       final data = jsonDecode(utf8.decode(response.bodyBytes));
       if (data is! List) throw const FormatException('Expected list');
       if (data.isEmpty) throw const CatApiError('Сервис вернул пустой список.');
-      final total = int.tryParse(response.headers['pagination-count'] ?? '');
-      return (data.map(_object).toList(), total);
+      return data.map(_object).toList();
     } on FormatException {
       throw const CatApiError('Не удалось прочитать ответ сервиса.');
     }
   }
 
-  Future<http.Response> _get(
-    Uri uri, {
-    Map<String, String>? headers,
-    bool freshConnection = false,
-  }) async {
+  Future<http.Response> _get(Uri uri, {Map<String, String>? headers}) async {
     final abort = Completer<void>();
-    var awaitingBody = false;
     try {
       // Requests carry an API key only to the configured endpoint.
-      final request =
-          http.AbortableRequest('GET', uri, abortTrigger: abort.future)
-            ..followRedirects = false
-            // A stalled connection also affected its next small response on Android.
-            ..persistentConnection = !freshConnection;
+      final request = http.AbortableRequest(
+        'GET',
+        uri,
+        abortTrigger: abort.future,
+      )..followRedirects = false;
       if (headers != null) request.headers.addAll(headers);
-      final response = await _client.send(request).timeout(timeout);
-      awaitingBody = true;
-      final bodyTimeout = timeout < _bodyTimeout ? timeout : _bodyTimeout;
-      return await http.Response.fromStream(response).timeout(bodyTimeout);
+      return await _client
+          .send(request)
+          .then(http.Response.fromStream)
+          .timeout(timeout);
     } on TimeoutException {
       abort.complete();
-      if (awaitingBody) {
-        if (headers?.containsKey('range') ?? false) {
-          throw const _BodyTimeout(
-            'Фото не скачалось до конца. Попробуйте ещё раз.',
-          );
-        }
-        throw const _BodyTimeout(
-          'Сервис начал ответ, но не передал данные вовремя.',
-        );
-      }
       throw const CatApiError('Сервис долго не отвечает. Попробуйте ещё раз.');
     } on TlsException {
       throw const CatApiError('Не удалось установить защищённое соединение.');

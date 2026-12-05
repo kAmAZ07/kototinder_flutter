@@ -1,7 +1,6 @@
 import 'dart:async';
 import 'dart:convert';
 import 'dart:typed_data';
-import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
@@ -54,18 +53,14 @@ class _FeedApi extends CatApi {
 }
 
 class _StalledBodyClient extends http.BaseClient {
-  int cancellations = 0;
-  final bothCancelled = Completer<void>();
-  final connectionReuse = <bool>[];
+  final cancelled = Completer<void>();
 
   @override
   Future<http.StreamedResponse> send(http.BaseRequest request) async {
     final abortable = request as http.AbortableRequest;
-    connectionReuse.add(request.persistentConnection);
     final body = StreamController<List<int>>();
     abortable.abortTrigger?.then((_) {
-      cancellations++;
-      if (cancellations == 2) bothCancelled.complete();
+      cancelled.complete();
       body.close();
     });
     return http.StreamedResponse(body.stream, 200);
@@ -342,32 +337,6 @@ void main() {
     expect(requests, [_cat.photoUrl, cdn]);
   });
 
-  test('catalog joins all pages before presenting the sorted list', () async {
-    final seenPages = <String>[];
-    final api = CatApi(
-      baseUrl: 'https://api.example.test/v1',
-      client: MockClient((request) async {
-        expect(request.url.path, '/v1/breeds');
-        final page = request.url.queryParameters['page'] ?? '';
-        seenPages.add(page);
-        final names = page == '0' ? ['Siamese', 'British'] : ['Abyssinian'];
-        return http.Response(
-          jsonEncode(names.map((name) => {'name': name}).toList()),
-          200,
-          headers: {'pagination-count': '3'},
-        );
-      }),
-    );
-    addTearDown(api.close);
-    final breeds = await api.breeds();
-    expect(seenPages, ['0', '1']);
-    expect(breeds.map((breed) => breed.name), [
-      'Abyssinian',
-      'British',
-      'Siamese',
-    ]);
-  });
-
   test(
     'a stalled response body is cancelled after HTTP headers arrive',
     () async {
@@ -378,56 +347,8 @@ void main() {
         timeout: const Duration(milliseconds: 5),
       );
       addTearDown(api.close);
-      await expectLater(
-        api.breeds(),
-        throwsA(
-          isA<CatApiError>().having(
-            (error) => error.message,
-            'message',
-            contains('начал ответ'),
-          ),
-        ),
-      );
-      await client.bothCancelled.future.timeout(const Duration(seconds: 1));
-      expect(client.connectionReuse, [true, false]);
-    },
-  );
-
-  test(
-    'photo joins valid byte ranges and decodes the resulting image',
-    () async {
-      final recorder = ui.PictureRecorder();
-      ui.Canvas(recorder).drawColor(const Color(0xFFD58D66), ui.BlendMode.src);
-      final picture = recorder.endRecording();
-      final image = await picture.toImage(2, 2);
-      picture.dispose();
-      final png = await image.toByteData(format: ui.ImageByteFormat.png);
-      image.dispose();
-      expect(png, isNotNull);
-      final bytes = Uint8List(20000);
-      bytes.setAll(0, png!.buffer.asUint8List());
-
-      final ranges = <String>[];
-      final api = CatApi(
-        client: MockClient((request) async {
-          final range = request.headers['range'] ?? '';
-          ranges.add(range);
-          final (start, end) = switch (range) {
-            'bytes=0-8191' => (0, 8191),
-            'bytes=8192-16383' => (8192, 16383),
-            'bytes=16384-19999' => (16384, 19999),
-            _ => throw StateError('Unexpected photo range'),
-          };
-          return http.Response.bytes(
-            bytes.sublist(start, end + 1),
-            206,
-            headers: {'content-range': 'bytes $start-$end/${bytes.length}'},
-          );
-        }),
-      );
-      addTearDown(api.close);
-      expect(await api.photo(_cat.photoUrl), bytes);
-      expect(ranges, ['bytes=0-8191', 'bytes=8192-16383', 'bytes=16384-19999']);
+      await expectLater(api.breeds(), throwsA(isA<CatApiError>()));
+      await client.cancelled.future.timeout(const Duration(seconds: 1));
     },
   );
 }
